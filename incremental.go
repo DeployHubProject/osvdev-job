@@ -120,6 +120,7 @@ func processIncremental(client *http.Client, platform string, lastRun time.Time)
 
 	save := func() {
 		if !lastOK.IsZero() && lastOK.After(lastSaved) {
+			refreshStaleStats()
 			util.SaveLastRun(dbconn, platform, lastOK)
 			lastSaved = lastOK
 		}

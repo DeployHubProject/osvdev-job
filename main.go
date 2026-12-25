@@ -20,10 +20,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -294,6 +296,7 @@ func LoadFromOSVDev() {
 		}
 
 		cveCount := processEcosystem(client, platform)
+		refreshStaleStats()
 		totalCVEsUpdated += cveCount
 	}
 
@@ -398,6 +401,7 @@ func processEcosystem(client *http.Client, platform string) int {
 		}
 		logger.Sugar().Infof("Ecosystem: %s | New CVEs: %d | download=%s total=%s | Updating high water mark to %s",
 			platform, cveCount, downloadDur.Round(time.Millisecond), time.Since(start).Round(time.Millisecond), maxSeenTime.Format(time.RFC3339))
+		refreshStaleStats()
 		util.SaveLastRun(dbconn, platform, maxSeenTime)
 	} else {
 		logger.Sugar().Infof("Ecosystem: %s | No new CVEs found | download=%s total=%s",
@@ -887,6 +891,23 @@ func processEdges(ctx context.Context, content map[string]interface{}) error {
 	return nil
 }
 
+// staleStats holds the IDs of releases whose CVE edges changed since their
+// stats were last refreshed. Many CVEs touch the same releases, so they are
+// refreshed in batches rather than per CVE.
+var staleStats = map[string]bool{}
+
+func refreshStaleStats() {
+	if len(staleStats) == 0 {
+		return
+	}
+	ids := slices.Collect(maps.Keys(staleStats))
+	if err := database.RefreshReleaseStatsByID(context.Background(), dbconn.Database, ids); err != nil {
+		logger.Sugar().Errorf("Failed to refresh stats of %d releases: %v", len(ids), err)
+		return // keep them for the next attempt
+	}
+	clear(staleStats)
+}
+
 // ============================================================================
 // Release to CVE Materialized Edge Creation
 // BACKEND CONSISTENCY: Matches restapi/modules/releases/handlers.go
@@ -898,12 +919,24 @@ func updateReleaseEdgesForCVE(ctx context.Context, cveKey string) error {
 		FOR edge IN release2cve 
 			FILTER edge._to == @cveID 
 			REMOVE edge IN release2cve
+			RETURN OLD._from
 	`
-	dbconn.Database.Query(ctx, cleanupQuery, &arangodb.QueryOptions{
+	removed, err := dbconn.Database.Query(ctx, cleanupQuery, &arangodb.QueryOptions{
 		BindVars: map[string]interface{}{
 			"cveID": cveID,
 		},
 	})
+	if err != nil {
+		return err
+	}
+	for removed.HasMore() {
+		var releaseID string
+		if _, err := removed.ReadDocument(ctx, &releaseID); err != nil {
+			break
+		}
+		staleStats[releaseID] = true
+	}
+	removed.Close()
 
 	query := `
 		FOR cve IN cve
@@ -961,6 +994,9 @@ func updateReleaseEdgesForCVE(ctx context.Context, cveKey string) error {
 					FOR release, r2s IN 1..1 INBOUND sbom release2sbom
 						RETURN {
 							release_id: release._id,
+							cve_doc_id: cve.id,
+							cve_severity: cve.database_specific.severity_rating,
+							cve_score: cve.database_specific.cvss_base_score,
 							package_purl_full: sbomEdge.full_purl,
 							package_purl_base: purl.purl,
 							package_version: sbomEdge.version,
@@ -979,11 +1015,14 @@ func updateReleaseEdgesForCVE(ctx context.Context, cveKey string) error {
 	defer cursor.Close()
 
 	type Candidate struct {
-		ReleaseID       string `json:"release_id"`
-		PackagePurlFull string `json:"package_purl_full"`
-		PackagePurlBase string `json:"package_purl_base"`
-		PackageVersion  string `json:"package_version"`
-		NeedsValidation bool   `json:"needs_validation"`
+		ReleaseID       string      `json:"release_id"`
+		CveDocID        string      `json:"cve_doc_id"`
+		CveSeverity     interface{} `json:"cve_severity"`
+		CveScore        interface{} `json:"cve_score"`
+		PackagePurlFull string      `json:"package_purl_full"`
+		PackagePurlBase string      `json:"package_purl_base"`
+		PackageVersion  string      `json:"package_version"`
+		NeedsValidation bool        `json:"needs_validation"`
 	}
 
 	var candidates []Candidate
@@ -1062,12 +1101,16 @@ func updateReleaseEdgesForCVE(ctx context.Context, cveKey string) error {
 		}
 
 		seenInstances[instanceKey] = true
+		staleStats[cand.ReleaseID] = true
 
 		edgesToInsert = append(edgesToInsert, map[string]interface{}{
 			"_from":           cand.ReleaseID,
 			"_to":             cveID,
 			"type":            "static_analysis",
 			"package_purl":    cand.PackagePurlFull,
+			"cve_id":          cand.CveDocID,
+			"severity_rating": cand.CveSeverity,
+			"cvss_base_score": cand.CveScore,
 			"package_base":    cand.PackagePurlBase,
 			"package_version": cand.PackageVersion,
 			"created_at":      time.Now().UTC().Format(time.RFC3339),
