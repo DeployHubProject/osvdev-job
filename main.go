@@ -256,6 +256,12 @@ func backoff(attempt int) {
 	time.Sleep(time.Duration(attempt) * 2 * time.Second)
 }
 
+// skippedEcosystems lists ecosystems that are never loaded, keyed in lower case.
+// Chainguard is excluded because its feed is too large to process.
+var skippedEcosystems = map[string]bool{
+	"chainguard": true,
+}
+
 // ============================================================================
 // Main Import Logic
 // ============================================================================
@@ -292,6 +298,11 @@ func LoadFromOSVDev() {
 	for _, line := range lines {
 		platform := strings.TrimSpace(line)
 		if len(platform) == 0 {
+			continue
+		}
+
+		if skippedEcosystems[strings.ToLower(platform)] {
+			logger.Sugar().Infof("Ecosystem: %s | skipped (in skip list)", platform)
 			continue
 		}
 

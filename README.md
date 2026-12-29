@@ -20,7 +20,7 @@ CVE data is refreshed from OSV.dev every 15 minutes by default. The loader uses 
 
 ## Supported Ecosystems
 
-All ecosystems published in the OSV ecosystem index are processed automatically, including npm, PyPI, Maven, Go, NuGet, RubyGems, cargo (crates.io), Composer, apk (Alpine/Wolfi), and deb (Debian/Ubuntu). No configuration is required to add a new ecosystem — if OSV publishes it, the loader will pick it up.
+All ecosystems published in the OSV ecosystem index are processed automatically, except Chainguard (skipped because its feed is too large). This includes npm, PyPI, Maven, Go, NuGet, RubyGems, cargo (crates.io), Composer, apk (Alpine/Wolfi), and deb (Debian/Ubuntu). No configuration is required to add a new ecosystem — if OSV publishes it, the loader will pick it up. To skip another one, add it to `skippedEcosystems` in `main.go`.
 
 ## Schedule
 

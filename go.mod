@@ -5,7 +5,7 @@ go 1.26.10
 require (
 	github.com/arangodb/go-driver/v2 v2.5.0
 	github.com/google/osv-scanner v1.9.2
-	github.com/ortelius/ortelius/v12 v12.0.565
+	github.com/ortelius/ortelius/v12 v12.0.569
 )
 
 require (
