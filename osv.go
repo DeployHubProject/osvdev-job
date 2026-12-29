@@ -170,11 +170,22 @@ func changedIDs(ctx context.Context, found map[string]string) ([]string, error) 
 
 	var changed []string
 	for _, id := range slices.Sorted(maps.Keys(found)) {
-		if mod, ok := stored[id]; !ok || mod != found[id] {
+		if mod, ok := stored[id]; !ok || !sameModified(mod, found[id]) {
 			changed = append(changed, id)
 		}
 	}
 	return changed, nil
+}
+
+// sameModified compares modification dates to the microsecond: querybatch
+// truncates them to that, while full records can carry nanoseconds.
+func sameModified(a, b string) bool {
+	ta, errA := time.Parse(time.RFC3339Nano, a)
+	tb, errB := time.Parse(time.RFC3339Nano, b)
+	if errA != nil || errB != nil {
+		return a == b
+	}
+	return ta.Truncate(time.Microsecond).Equal(tb.Truncate(time.Microsecond))
 }
 
 // loadReferencedCVEs returns the number of CVEs added or updated.
