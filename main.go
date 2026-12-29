@@ -16,7 +16,6 @@ import (
 	"archive/zip"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -367,59 +366,8 @@ func processEcosystem(client *http.Client, platform string) int {
 
 	downloadDur := time.Since(start)
 
-	var maxSeenTime = lastRunTime
-	var cveCount int
-
-	for _, f := range zipReader.File {
-		if f.FileInfo().IsDir() || strings.Contains(f.Name, "/") {
-			continue
-		}
-
-		func() {
-			rc, err := f.Open()
-			if err != nil {
-				return
-			}
-			defer rc.Close()
-
-			var content map[string]interface{}
-			if err := json.NewDecoder(rc).Decode(&content); err != nil {
-				return
-			}
-
-			modStr, _ := content["modified"].(string)
-			if modStr != "" {
-				modTime, err := time.Parse(time.RFC3339, modStr)
-				if err == nil {
-					if modTime.After(maxSeenTime) {
-						maxSeenTime = modTime
-					}
-					if !modTime.After(lastRunTime) {
-						return
-					}
-				}
-			}
-
-			if ingestRecord(content) {
-				cveCount++
-			}
-		}()
-	}
-
-	if cveCount > 0 {
-		if maxSeenTime.IsZero() {
-			maxSeenTime = time.Now().UTC()
-		}
-		logger.Sugar().Infof("Ecosystem: %s | New CVEs: %d | download=%s total=%s | Updating high water mark to %s",
-			platform, cveCount, downloadDur.Round(time.Millisecond), time.Since(start).Round(time.Millisecond), maxSeenTime.Format(time.RFC3339))
-		refreshStaleStats()
-		util.SaveLastRun(dbconn, platform, maxSeenTime)
-	} else {
-		logger.Sugar().Infof("Ecosystem: %s | No new CVEs found | download=%s total=%s",
-			platform, downloadDur.Round(time.Millisecond), time.Since(start).Round(time.Millisecond))
-	}
-
-	return cveCount
+	logger.Sugar().Infof("Ecosystem: %s | all.zip downloaded in %s", platform, downloadDur.Round(time.Millisecond))
+	return processZip(platform, zipReader.File, lastRunTime)
 }
 
 // ============================================================================

@@ -10,12 +10,13 @@ package main
 // all.zip is still used for the first load (no high-water mark) or when the
 // backlog is larger than OSV_INCREMENTAL_MAX.
 //
-// Records are processed oldest-first and the high-water mark is checkpointed
-// every checkpointEvery records, and the loop stops on a time budget
+// Both paths process records oldest-first, checkpoint the high-water mark
+// every checkpointEvery records or checkpointInterval, and stop on a time budget
 // (OSV_ECO_BUDGET / OSV_RUN_BUDGET), so the next run resumes where this one
 // stopped instead of restarting the ecosystem from zero.
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -31,6 +32,8 @@ import (
 const (
 	osvObjectURL    = "https://www.googleapis.com/download/storage/v1/b/osv-vulnerabilities/o/%s?alt=media"
 	checkpointEvery = 100
+	// Also checkpoint on time, for records that are slow to ingest.
+	checkpointInterval = 30 * time.Second
 )
 
 // If more records than this changed, one zip download is cheaper than N fetches.
@@ -114,18 +117,99 @@ func processIncremental(client *http.Client, platform string, lastRun time.Time)
 	logger.Sugar().Infof("Ecosystem: %s | incremental: %d changed records since %s",
 		platform, len(changed), lastRun.Format(time.RFC3339Nano))
 
-	cveCount := 0
-	var lastOK time.Time // timestamp of the last record fully handled
-	var lastSaved time.Time
-
-	save := func() {
-		if !lastOK.IsZero() && lastOK.After(lastSaved) {
-			refreshStaleStats()
-			util.SaveLastRun(dbconn, platform, lastOK)
-			lastSaved = lastOK
+	cveCount := processRecords(platform, changed, start, func(rec changedRec) (map[string]interface{}, error) {
+		raw, err := httpGetWithRetry(client, osvObject(platform, rec.id+".json"), rec.id)
+		if err != nil {
+			return nil, err
 		}
+
+		var content map[string]interface{}
+		if err := json.Unmarshal(raw, &content); err != nil {
+			logger.Sugar().Warnf("Ecosystem: %s | %s: bad JSON, skipping: %v", platform, rec.id, err)
+			return nil, nil
+		}
+		return content, nil
+	})
+	return cveCount, true
+}
+
+// processZip ingests the records in an all.zip that are newer than lastRun.
+// Zip entries are in no useful order, so they are sorted by modification time
+// first; that makes every checkpoint a safe place to resume from.
+func processZip(platform string, files []*zip.File, lastRun time.Time) int {
+	byName := make(map[string]*zip.File, len(files))
+	var changed []changedRec
+
+	for _, f := range files {
+		if f.FileInfo().IsDir() || strings.Contains(f.Name, "/") {
+			continue
+		}
+
+		var header struct {
+			Modified string `json:"modified"`
+		}
+		if err := decodeZipFile(f, &header); err != nil {
+			logger.Sugar().Warnf("Ecosystem: %s | %s: unreadable, skipping: %v", platform, f.Name, err)
+			continue
+		}
+
+		// A record with no usable timestamp keeps the zero time: it is always
+		// processed and never moves the high-water mark.
+		ts, err := time.Parse(time.RFC3339Nano, header.Modified)
+		if err == nil && !ts.After(lastRun) {
+			continue
+		}
+
+		byName[f.Name] = f
+		changed = append(changed, changedRec{id: f.Name, ts: ts})
 	}
 
+	sort.Slice(changed, func(i, j int) bool { return changed[i].ts.Before(changed[j].ts) })
+
+	return processRecords(platform, changed, time.Now(), func(rec changedRec) (map[string]interface{}, error) {
+		var content map[string]interface{}
+		if err := decodeZipFile(byName[rec.id], &content); err != nil {
+			logger.Sugar().Warnf("Ecosystem: %s | %s: bad JSON, skipping: %v", platform, rec.id, err)
+			return nil, nil
+		}
+		return content, nil
+	})
+}
+
+func decodeZipFile(f *zip.File, v interface{}) error {
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	return json.NewDecoder(rc).Decode(v)
+}
+
+// processRecords ingests records that are sorted oldest first, saving the
+// high-water mark as it goes and stopping when the time budget runs out.
+// load returns nil content for a record to skip, and an error to stop the run.
+func processRecords(platform string, changed []changedRec, start time.Time,
+	load func(changedRec) (map[string]interface{}, error)) int {
+
+	cveCount := 0
+	var mark time.Time // everything up to here has been handled
+	var lastSaved time.Time
+	savedAt := time.Now()
+
+	save := func() {
+		savedAt = time.Now()
+		if !mark.After(lastSaved) {
+			return
+		}
+		refreshStaleStats()
+		if err := util.SaveLastRun(dbconn, platform, mark); err != nil {
+			logger.Sugar().Errorf("Ecosystem: %s | failed to save high water mark: %v", platform, err)
+			return
+		}
+		lastSaved = mark
+	}
+
+	done := 0
 	for i, rec := range changed {
 		if time.Since(start) > ecoBudget || runBudgetExceeded() {
 			logger.Sugar().Infof("Ecosystem: %s | time budget reached at %d/%d, will resume next run",
@@ -133,34 +217,35 @@ func processIncremental(client *http.Client, platform string, lastRun time.Time)
 			break
 		}
 
-		raw, err := httpGetWithRetry(client, osvObject(platform, rec.id+".json"), rec.id)
+		content, err := load(rec)
 		if err != nil {
 			// Stop here: the mark stays at the last good record, so the next
 			// tick retries from this one instead of skipping it.
 			logger.Sugar().Errorf("Ecosystem: %s | fetch %s failed, stopping this run: %v", platform, rec.id, err)
 			break
 		}
-
-		var content map[string]interface{}
-		if err := json.Unmarshal(raw, &content); err != nil {
-			logger.Sugar().Warnf("Ecosystem: %s | %s: bad JSON, skipping: %v", platform, rec.id, err)
-		} else if ingestRecord(content) {
+		if content != nil && ingestRecord(content) {
 			cveCount++
 		}
+		done++
 
-		lastOK = rec.ts
+		// Records sharing a timestamp must all be handled before the mark
+		// reaches it, or a resume would skip the rest of them.
+		if i+1 == len(changed) || changed[i+1].ts.After(rec.ts) {
+			mark = rec.ts
+		}
 
-		if (i+1)%checkpointEvery == 0 {
+		if done%checkpointEvery == 0 || time.Since(savedAt) > checkpointInterval {
 			save()
 			logger.Sugar().Infof("Ecosystem: %s | progress %d/%d (CVEs updated: %d) elapsed=%s",
-				platform, i+1, len(changed), cveCount, time.Since(start).Round(time.Second))
+				platform, done, len(changed), cveCount, time.Since(start).Round(time.Second))
 		}
 	}
 
 	save()
-	logger.Sugar().Infof("Ecosystem: %s | incremental done | New CVEs: %d of %d changed | total=%s",
-		platform, cveCount, len(changed), time.Since(start).Round(time.Millisecond))
-	return cveCount, true
+	logger.Sugar().Infof("Ecosystem: %s | done %d/%d | New CVEs: %d | total=%s",
+		platform, done, len(changed), cveCount, time.Since(start).Round(time.Millisecond))
+	return cveCount
 }
 
 // ingestRecord is the per-record work shared by the zip and incremental paths.
