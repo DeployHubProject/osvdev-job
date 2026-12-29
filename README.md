@@ -4,7 +4,7 @@ The OSV Loader (`osvdev-job`) is a Kubernetes CronJob that continuously synchron
 
 ## What It Does
 
-On each run the loader fetches the full list of ecosystems published by osv.dev, then for each ecosystem downloads and processes the vulnerability feed. For every new or updated entry it:
+On each run the loader takes the distinct package purls referenced by SBOMs, asks the OSV.dev API (`/v1/querybatch`) for their advisories, and fetches the full record (`/v1/vulns/{id}`) of each one that is new or changed. For every such entry it:
 
 1. Normalizes the vulnerability record — package names, version ranges, CVE/GHSA alias mappings, and CVSS scores
 2. Upserts the record into ArangoDB, skipping entries whose modification timestamp has not changed since the last run
@@ -16,11 +16,11 @@ On each run the loader fetches the full list of ecosystems published by osv.dev,
 
 Ortelius correlates the packages listed in your release SBOMs against the vulnerability intelligence ingested by this job. When a new CVE is disclosed against a package you have deployed, Ortelius detects it within the next sync cycle and surfaces it on your dashboard with MTTR tracking, SLA status, and blast-radius analysis across all affected endpoints.
 
-CVE data is refreshed from OSV.dev every 15 minutes by default. The loader uses a high-water-mark per ecosystem so only genuinely new or updated vulnerability records are processed on each run, keeping execution fast even as the OSV dataset grows.
+CVE data is refreshed from OSV.dev every 15 minutes by default. Only advisories of packages referenced by an SBOM are loaded, so the work grows with your SBOMs rather than with the OSV dataset.
 
 ## Supported Ecosystems
 
-All ecosystems published in the OSV ecosystem index are processed automatically, except Chainguard (skipped because its feed is too large). This includes npm, PyPI, Maven, Go, NuGet, RubyGems, cargo (crates.io), Composer, apk (Alpine/Wolfi), and deb (Debian/Ubuntu). No configuration is required to add a new ecosystem — if OSV publishes it, the loader will pick it up. To skip another one, add it to `skippedEcosystems` in `main.go`.
+Any package purl that the OSV API can resolve is covered, including Chainguard. Purls OSV rejects are logged and skipped.
 
 ## Schedule
 
@@ -28,9 +28,7 @@ The CronJob runs every 15 minutes by default (`*/15 * * * *`) with `concurrencyP
 
 ## State Persistence
 
-The loader tracks the last processed modification timestamp per ecosystem in ArangoDB. This prevents redundant reprocessing and ensures that lifecycle and edge updates are triggered only for genuinely new vulnerability disclosures.
-
-High-water-mark records are stored in the shared `metadata` collection (one document per ecosystem, keyed by ecosystem name, e.g. `npm`, `pypi`) — the same collection the main Ortelius backend exposes generically via `GET/PUT /api/v1/metadata/:key`. Avoid writing to a key that matches an OSV ecosystem name through that API, as it will overwrite this job's high-water mark and force a full reprocess of that ecosystem's feed on the next run.
+A record is fetched only when its modification date differs from the stored CVE document, so there is no separate high-water mark. A run stops after `OSV_RUN_BUDGET` (default 9 minutes) and the next one picks up the remaining records.
 
 ## Lazy Edges (`LAZY_CVE_EDGES`)
 

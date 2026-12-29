@@ -9,11 +9,11 @@
 // 5. Normalized all outgoing timestamps to RFC3339 strings for AQL compatibility
 // 6. BACKEND CONSISTENCY: Matching validation logic with restapi/modules/releases/handlers.go
 // 7. IMPROVED FORMATTING: All AQL queries formatted for maximum readability
-// 8. OPTIMIZATION: Uses If-Modified-Since headers to skip unchanged zip downloads from GCS
+// 8. OPTIMIZATION: Only loads CVEs of packages referenced by an SBOM purl
 package main
 
 import (
-	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -22,7 +22,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -44,9 +43,7 @@ var dbconn = database.InitializeDatabase()
 //
 // All overridable by env var so the CronJob can be retuned without a rebuild.
 // Defaults are chosen so a worst-case run stays under activeDeadlineSeconds
-// (780s) in the Helm chart:
-//   perRequestTimeout (240s) x maxAttempts is bounded per ecosystem, and a
-//   failed ecosystem is skipped rather than aborting the whole run.
+// (780s) in the Helm chart, together with OSV_RUN_BUDGET.
 // ============================================================================
 
 var (
@@ -76,18 +73,23 @@ func envInt(key string, def int) int {
 	return def
 }
 
-// httpGetWithRetry fetches url with a per-attempt context deadline, so a
+// httpStatusError is a 4xx response.
+type httpStatusError int
+
+func (e httpStatusError) Error() string { return fmt.Sprintf("HTTP %d", int(e)) }
+
+// httpDoWithRetry sends a request with a per-attempt context deadline, so a
 // stalled read is cancelled rather than hanging indefinitely. Retries on
-// timeout and on 5xx; 4xx is returned immediately since retrying will not
-// help. The body is capped at maxBodyBytes to bound memory.
-func httpGetWithRetry(client *http.Client, urlStr, label string) ([]byte, error) {
+// timeout, 429 and 5xx; other 4xx are returned immediately since retrying will
+// not help. The body is capped at maxBodyBytes to bound memory.
+func httpDoWithRetry(client *http.Client, method, urlStr string, payload []byte, label string) ([]byte, error) {
 	var lastErr error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		start := time.Now()
 
 		ctx, cancel := context.WithTimeout(context.Background(), perRequestTimeout)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
+		req, err := http.NewRequestWithContext(ctx, method, urlStr, bytes.NewReader(payload))
 		if err != nil {
 			cancel()
 			return nil, fmt.Errorf("%s: build request: %w", label, err)
@@ -106,12 +108,12 @@ func httpGetWithRetry(client *http.Client, urlStr, label string) ([]byte, error)
 			continue
 		}
 
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
 			resp.Body.Close()
 			cancel()
-			return nil, fmt.Errorf("%s: HTTP %d", label, resp.StatusCode)
+			return nil, fmt.Errorf("%s: %w", label, httpStatusError(resp.StatusCode))
 		}
-		if resp.StatusCode >= 500 {
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 			resp.Body.Close()
 			cancel()
 			lastErr = fmt.Errorf("%s: HTTP %d", label, resp.StatusCode)
@@ -142,123 +144,8 @@ func httpGetWithRetry(client *http.Client, urlStr, label string) ([]byte, error)
 	return nil, fmt.Errorf("%s: all %d attempts failed: %w", label, maxAttempts, lastErr)
 }
 
-// downloadZipWithRetry streams url to a temp file and opens it as a zip.
-//
-// Streaming to disk (rather than io.ReadAll into memory) keeps large
-// ecosystems such as Ubuntu from blowing the pod memory limit, and lets us
-// validate the archive before use. A truncated body (size cap hit, short
-// read vs Content-Length, or an unreadable zip central directory) is treated
-// as a retryable failure instead of surfacing later as
-// "zip: not a valid zip file". The caller must call cleanup() when done.
-func downloadZipWithRetry(client *http.Client, urlStr, label string, lastRun time.Time) (*zip.ReadCloser, func(), bool, error) {
-	var lastErr error
-
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		start := time.Now()
-
-		zr, cleanup, isNotModified, retry, err := downloadZipOnce(client, urlStr, label, lastRun)
-		if err == nil {
-			if !isNotModified {
-				logger.Sugar().Debugf("%s: fetched zip in %s (attempt %d)", label, time.Since(start).Round(time.Millisecond), attempt)
-			}
-			return zr, cleanup, isNotModified, nil
-		}
-		if !retry {
-			return nil, nil, false, err
-		}
-
-		lastErr = err
-		logger.Sugar().Warnf("%s: attempt %d/%d failed after %s: %v", label, attempt, maxAttempts, time.Since(start).Round(time.Millisecond), err)
-		if attempt < maxAttempts {
-			backoff(attempt)
-		}
-	}
-
-	return nil, nil, false, fmt.Errorf("%s: all %d attempts failed: %w", label, maxAttempts, lastErr)
-}
-
-// downloadZipOnce performs a single attempt. The bool result reports whether
-// a failure is worth retrying. The first bool indicates if the file is unmodified (HTTP 304).
-func downloadZipOnce(client *http.Client, urlStr, label string, lastRun time.Time) (*zip.ReadCloser, func(), bool, bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), perRequestTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-	if err != nil {
-		return nil, nil, false, false, fmt.Errorf("%s: build request: %w", label, err)
-	}
-
-	// Add dynamic caching validation headers using standard RFC7231 time format
-	if !lastRun.IsZero() {
-		req.Header.Set("If-Modified-Since", lastRun.UTC().Format(http.TimeFormat))
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, nil, false, true, err
-	}
-	defer resp.Body.Close()
-
-	// Handle GCS HTTP 304 Not Modified optimization early (no transmission body payload)
-	if resp.StatusCode == http.StatusNotModified {
-		return nil, nil, true, false, nil
-	}
-
-	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-		return nil, nil, false, false, fmt.Errorf("%s: HTTP %d", label, resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, nil, false, true, fmt.Errorf("%s: HTTP %d", label, resp.StatusCode)
-	}
-
-	tmp, err := os.CreateTemp("", "osv-*.zip")
-	if err != nil {
-		return nil, nil, false, false, fmt.Errorf("%s: create temp file: %w", label, err)
-	}
-	cleanup := func() {
-		tmp.Close()
-		os.Remove(tmp.Name())
-	}
-
-	// One byte past the cap so oversize is detected rather than truncated.
-	n, err := io.Copy(tmp, io.LimitReader(resp.Body, maxBodyBytes+1))
-	if err != nil {
-		cleanup()
-		return nil, nil, false, true, fmt.Errorf("body read failed after %d bytes: %w", n, err)
-	}
-	if n > maxBodyBytes {
-		cleanup()
-		return nil, nil, false, false, fmt.Errorf("%s: archive exceeds OSV_MAX_BODY_MB limit (%d MB)", label, maxBodyBytes>>20)
-	}
-	if resp.ContentLength > 0 && n != resp.ContentLength {
-		cleanup()
-		return nil, nil, false, true, fmt.Errorf("short read: got %d of %d bytes", n, resp.ContentLength)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
-		return nil, nil, false, true, err
-	}
-
-	zr, err := zip.OpenReader(tmp.Name())
-	if err != nil {
-		os.Remove(tmp.Name())
-		return nil, nil, false, true, fmt.Errorf("invalid zip (%d bytes received): %w", n, err)
-	}
-
-	return zr, func() {
-		zr.Close()
-		os.Remove(tmp.Name())
-	}, false, false, nil
-}
-
 func backoff(attempt int) {
 	time.Sleep(time.Duration(attempt) * 2 * time.Second)
-}
-
-// skippedEcosystems lists ecosystems that are never loaded, keyed in lower case.
-// Chainguard is excluded because its feed is too large to process.
-var skippedEcosystems = map[string]bool{
-	"chainguard": true,
 }
 
 // ============================================================================
@@ -266,14 +153,12 @@ var skippedEcosystems = map[string]bool{
 // ============================================================================
 
 func LoadFromOSVDev() {
-	baseURL := "https://www.googleapis.com/download/storage/v1/b/osv-vulnerabilities/o/ecosystems.txt?alt=media"
-
 	// Bounded transport. Without these, a stalled TCP read blocks forever:
-	// a single slow ecosystem fetch pushed a run past its 15 minute schedule,
+	// a single slow fetch pushed a run past its 15 minute schedule,
 	// and concurrencyPolicy: Forbid then skipped every subsequent tick.
 	//
 	// ResponseHeaderTimeout bounds the wait for the first byte. The body read
-	// itself is bounded per-request by the context in httpGetWithRetry, since
+	// itself is bounded per-request by the context in httpDoWithRetry, since
 	// a flat Client.Timeout would also cap large legitimate downloads.
 	tr := &http.Transport{
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: false, MinVersion: tls.VersionTLS12},
@@ -286,32 +171,13 @@ func LoadFromOSVDev() {
 	}
 	client := &http.Client{Transport: tr}
 
-	body, err := httpGetWithRetry(client, baseURL, "ecosystems.txt")
+	totalCVEsUpdated, err := loadReferencedCVEs(client)
 	if err != nil {
 		logger.Sugar().Fatal(err)
 	}
 
-	lines := strings.Split(string(body), "\n")
-	totalCVEsUpdated := 0
-
-	for _, line := range lines {
-		platform := strings.TrimSpace(line)
-		if len(platform) == 0 {
-			continue
-		}
-
-		if skippedEcosystems[strings.ToLower(platform)] {
-			logger.Sugar().Infof("Ecosystem: %s | skipped (in skip list)", platform)
-			continue
-		}
-
-		cveCount := processEcosystem(client, platform)
-		refreshStaleStats()
-		totalCVEsUpdated += cveCount
-	}
-
 	if totalCVEsUpdated > 0 {
-		logger.Sugar().Infof("All ecosystems processed. Total CVEs updated: %d. Running lifecycle tracking...", totalCVEsUpdated)
+		logger.Sugar().Infof("Total CVEs updated: %d. Running lifecycle tracking...", totalCVEsUpdated)
 		if err := updateLifecycleForNewCVEs(totalCVEsUpdated); err != nil {
 			logger.Sugar().Warnf("Failed to update lifecycle tracking after CVE updates: %v", err)
 		} else {
@@ -320,54 +186,12 @@ func LoadFromOSVDev() {
 	} else {
 		logger.Sugar().Infof("No CVE updates. Skipping lifecycle tracking.")
 	}
-}
 
-// ============================================================================
-// Ecosystem Processing
-// ============================================================================
-
-func processEcosystem(client *http.Client, platform string) int {
-	// Stay under the Job's activeDeadlineSeconds so the run exits cleanly
-	// (and lifecycle tracking still runs) instead of being killed.
-	if runBudgetExceeded() {
-		logger.Sugar().Infof("Ecosystem: %s | run budget exhausted, deferring to next run", platform)
-		return 0
+	// Recompute every release's stats, which also repairs any that an earlier
+	// interrupted run or failed refresh left stale.
+	if err := database.RefreshAllReleaseStats(context.Background(), dbconn.Database); err != nil {
+		logger.Sugar().Errorf("Failed to refresh release stats: %v", err)
 	}
-
-	lastRunTime, _ := util.GetLastRun(dbconn, platform)
-
-	// Incremental path: read <eco>/modified_id.csv and fetch only changed records.
-	// Falls back to all.zip on first load, CSV failure, or very large backlog.
-	if !lastRunTime.IsZero() {
-		if n, handled := processIncremental(client, platform, lastRunTime); handled {
-			return n
-		}
-	}
-
-	urlStr := fmt.Sprintf("https://www.googleapis.com/download/storage/v1/b/osv-vulnerabilities/o/%s%%2Fall.zip?alt=media", url.PathEscape(platform))
-
-	start := time.Now()
-
-	zipReader, cleanup, isNotModified, err := downloadZipWithRetry(client, urlStr, platform, lastRunTime)
-	if err != nil {
-		// A single bad ecosystem must not abort the run. Skipping it means
-		// the next scheduled tick retries it; hanging here means every
-		// subsequent tick is skipped by concurrencyPolicy: Forbid.
-		logger.Sugar().Errorf("Ecosystem: %s | SKIPPED after %s: %v", platform, time.Since(start).Round(time.Millisecond), err)
-		return 0
-	}
-
-	// Exit early if GCS verified the file has not been modified since our last check
-	if isNotModified {
-		logger.Sugar().Infof("Ecosystem: %s | Unchanged since last run (%s). Skipping download & processing.", platform, lastRunTime.Format(time.RFC3339))
-		return 0
-	}
-	defer cleanup()
-
-	downloadDur := time.Since(start)
-
-	logger.Sugar().Infof("Ecosystem: %s | all.zip downloaded in %s", platform, downloadDur.Round(time.Millisecond))
-	return processZip(platform, zipReader.File, lastRunTime)
 }
 
 // ============================================================================
